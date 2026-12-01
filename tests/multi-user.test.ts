@@ -105,7 +105,6 @@ beforeEach(async () => {
         MAX_ACTIVE_GLOBAL: '4'
     });
     delete process.env.IMAGE_RETENTION_DAYS;
-    delete process.env.AUTO_RECONCILE_INVALID_REQUESTS;
     const token = tokenFrom(issueSetupToken());
     const provision = await prepareSetup(token, 'admin');
     const sessionToken = confirmSetup(token, code(provision.secret), 'setup');
@@ -439,7 +438,7 @@ test('completed images and their charge survive a later streaming failure', asyn
     assert.equal(balance().balance, 100_000 - 111);
 });
 
-test('a disconnected request releases capacity and records unknown provider usage for review', async () => {
+test('a disconnected request releases capacity and automatically records zero charge', async () => {
     funds();
     const controller = new AbortController();
     const pending = generate(
@@ -453,8 +452,37 @@ test('a disconnected request releases capacity and records unknown provider usag
         accounting: string;
     };
     assert.equal(row.active, 0);
-    assert.equal(row.accounting, 'needs_reconciliation');
+    assert.equal(row.accounting, 'reconciled');
     assert.equal(balance().balance, 100_000);
+    assert.deepEqual(adminOverview().unresolved, []);
+});
+
+test('failed requests without saved images or reported usage automatically record zero charge', async () => {
+    funds();
+    for (const prompt of ['mock-error', 'mock-server-failure', 'mock-disconnect', 'mock-empty-result']) {
+        const response = await generate(request('/api/images', admin.token, form(prompt)));
+        const result = await response.json();
+        assert.equal(result.history.state, 'failed', prompt);
+        assert.equal(result.history.accounting, 'reconciled', prompt);
+    }
+    const stream = await generate(
+        request('/api/images', admin.token, form('mock-empty-stream-failure', { stream: 'true' }))
+    );
+    await stream.text();
+    assert.deepEqual(
+        database().prepare('SELECT state,accounting FROM generations ORDER BY created DESC,id DESC LIMIT 1').get(),
+        { state: 'failed', accounting: 'reconciled' }
+    );
+    assert.equal(balance().balance, 100_000);
+    assert.deepEqual(adminOverview().unresolved, []);
+    assert.equal(
+        (
+            database().prepare("SELECT COUNT(*) n FROM ledger WHERE kind='reconciliation' AND amount=0").get() as {
+                n: number;
+            }
+        ).n,
+        5
+    );
 });
 
 test('streaming admission follows upstream single-image and output-format constraints', async () => {
@@ -503,9 +531,8 @@ test('browser requests validate raw image parameters before admission in generat
     assert.equal((database().prepare('SELECT COUNT(*) n FROM generations').get() as { n: number }).n, 0);
 });
 
-test('initial streaming parameter rejection can reconcile but accepted stream failures cannot', async () => {
+test('initial streaming rejection reconciles while partial results retain their usage charge', async () => {
     funds();
-    process.env.AUTO_RECONCILE_INVALID_REQUESTS = 'true';
     for (const mode of ['generate', 'edit']) {
         const response = await generate(
             request('/api/images', admin.token, form('mock-invalid-param', { mode, stream: 'true' }))

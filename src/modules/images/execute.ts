@@ -2,7 +2,7 @@ import { ImageParameterError, validateImageParameters } from '@/lib/image-params
 import { DEFAULT_GPT_IMAGE_MODEL, DEFAULT_SVG_WRITER_MODEL, GIF_FRAME_COUNT, GIF_FRAME_DURATION_MS, IMAGE_OUTPUT_FORMATS, type ImageBackground, type ImageComplexity, type ImageMode, type ImageModeration, type ImageOutputFormat, type ImageQuality, isGptImageModel, type SvgReasoningEffort } from '@/lib/models';
 import { isMultiUser, privateHeaders } from '@/modules/multi-user/config';
 import type { generationAccess } from '@/modules/multi-user/generation';
-import { generationFailure, type GenerationFailure } from '@/modules/multi-user/generation-errors';
+import { generationFailure, type GenerationFailure, MultiUserOpenAI } from '@/modules/multi-user/generation-errors';
 import crypto from 'crypto';
 import fs from 'fs/promises';
 import { NextResponse } from 'next/server';
@@ -134,10 +134,10 @@ export async function executeImages(request: Request, createAccess: () => Return
     }
     let access: ReturnType<typeof generationAccess> = null;
     let streamingHandedOff = false;
-    let providerAccepted = false;
     try {
         access = createAccess();
-        const openai = new OpenAI({
+        const Client = access ? MultiUserOpenAI : OpenAI;
+        const openai = new Client({
             apiKey: process.env.OPENAI_API_KEY,
             baseURL: process.env.OPENAI_API_BASE_URL,
             maxRetries: access ? 0 : 2
@@ -228,7 +228,6 @@ export async function executeImages(request: Request, createAccess: () => Return
 
                 access?.start({ ...baseParams, mode: 'generate', stream: true });
                 const stream = await openai.images.generate(streamParams, { signal: request.signal });
-                providerAccepted = true;
 
                 // Create SSE response
                 const encoder = new TextEncoder();
@@ -342,7 +341,6 @@ export async function executeImages(request: Request, createAccess: () => Return
             if (!access) console.log('Calling OpenAI generate with params:', baseParams);
             access?.start({ ...baseParams, mode: 'generate' });
             result = await openai.images.generate(baseParams, { signal: request.signal });
-            providerAccepted = true;
         } else if (mode === 'edit') {
             const imageFiles: File[] = [];
             for (const [key, value] of formData.entries()) {
@@ -387,7 +385,6 @@ export async function executeImages(request: Request, createAccess: () => Return
 
                 access?.start({ ...baseEditParams, mode: 'edit', stream: true });
                 const stream = await openai.images.edit(streamEditParams, { signal: request.signal });
-                providerAccepted = true;
 
                 // Create SSE response for edit
                 const encoder = new TextEncoder();
@@ -507,7 +504,6 @@ export async function executeImages(request: Request, createAccess: () => Return
                 });
             access?.start({ ...baseEditParams, mode: 'edit' });
             result = await openai.images.edit(baseEditParams, { signal: request.signal });
-            providerAccepted = true;
         } else {
             return NextResponse.json({ error: 'Invalid mode specified' }, { status: 400 });
         }
@@ -562,7 +558,7 @@ export async function executeImages(request: Request, createAccess: () => Return
             { headers: privateHeaders }
         );
     } catch (error: unknown) {
-        access?.finish(false, error, providerAccepted);
+        access?.finish(false, error);
         if (access || error instanceof ImageParameterError) {
             const details = generationFailure(error);
             const status = details.status === 401 || details.status === 403 ? 502 : details.status;

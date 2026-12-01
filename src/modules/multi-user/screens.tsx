@@ -444,7 +444,7 @@ function Administration() {
                                             <td>{usd(row.amount)}</td>
                                             <td>{usd(row.balance_after)}</td>
                                             <td>
-                                                {row.kind === 'usage' ? t(row.reason) : row.reason}{' '}
+                                                {row.actor === null ? t(row.reason) : row.reason}{' '}
                                                 {row.actor && `(${row.actor})`}
                                             </td>
                                         </tr>

@@ -19,6 +19,44 @@ export async function mockProvider() {
         const stream = json ? json.stream : /name="stream"\r\n\r\ntrue/.test(text);
         const format = json?.output_format || 'png';
         if (text.includes('mock-delay')) await new Promise((resolve) => setTimeout(resolve, 200));
+        if (text.includes('mock-top-level-error-usage') || text.includes('mock-top-level-error-svg-usage')) {
+            response.writeHead(400, {
+                'Content-Type': 'application/json',
+                'x-request-id': 'req_top_level_usage'
+            });
+            response.end(
+                JSON.stringify({
+                    error: {
+                        message: 'Rejected; secret sk-test-top-level and private provider text must not be stored',
+                        type: 'invalid_request_error',
+                        code: 'invalid_value',
+                        param: 'size'
+                    },
+                    ...(text.includes('svg-usage')
+                        ? {
+                              svg_usage: {
+                                  input_tokens: 100,
+                                  output_tokens: 200,
+                                  secret: 'sk-test-svg-usage',
+                                  provider_note: 'private SVG usage note'
+                              }
+                          }
+                        : {
+                              usage: {
+                                  ...usage,
+                                  input_tokens_details: {
+                                      ...usage.input_tokens_details,
+                                      secret: 'sk-test-input-details'
+                                  },
+                                  secret: 'sk-test-usage',
+                                  provider_note: 'private usage note'
+                              }
+                          }),
+                    unrelated: 'private envelope field'
+                })
+            );
+            return;
+        }
         if (text.includes('mock-invalid-param') || text.includes('mock-server-failure')) {
             response.writeHead(text.includes('mock-server-failure') ? 500 : 400, {
                 'Content-Type': 'application/json',
@@ -31,7 +69,11 @@ export async function mockProvider() {
                         type: 'invalid_request_error',
                         code: 'invalid_value',
                         param: 'size',
-                        ...(text.includes('with-usage') ? { usage } : {})
+                        ...(text.includes('with-malformed-usage')
+                            ? { usage: { output_tokens: 'unknown' } }
+                            : text.includes('with-usage')
+                              ? { usage }
+                              : {})
                     }
                 })
             );
@@ -48,9 +90,18 @@ export async function mockProvider() {
             );
             return;
         }
+        if (text.includes('mock-empty-result')) {
+            response.writeHead(200, { 'Content-Type': 'application/json' });
+            response.end(JSON.stringify({ created: Math.floor(Date.now() / 1000), data: [] }));
+            return;
+        }
         const returnedUsage = text.includes('mock-no-usage') ? undefined : usage;
         if (stream) {
             response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+            if (text.includes('mock-empty-stream-failure')) {
+                response.end('data: invalid-json\n\n');
+                return;
+            }
             const prefix = request.url?.endsWith('/edits') ? 'image_edit' : 'image_generation';
             response.write(
                 `data: ${JSON.stringify({ type: `${prefix}.partial_image`, b64_json: png, partial_image_index: 0 })}\n\n`

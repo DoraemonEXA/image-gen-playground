@@ -9,6 +9,8 @@ export type ApiUsage = {
     output_tokens?: number;
 };
 
+export type SvgUsage = Pick<ImagesResponse.SvgUsage, 'input_tokens' | 'output_tokens'>;
+
 export type CostDetails = {
     estimated_cost_usd: number;
     text_input_tokens: number;
@@ -79,7 +81,7 @@ export function tokensToUsd(tokens: number, perMillion: number): number {
 export function calculateApiCost(
     usage: ApiUsage | undefined | null,
     model: GptImageModel,
-    svg?: { model: SvgWriterModel; usage: ImagesResponse.SvgUsage }
+    svg?: { model: SvgWriterModel; usage: SvgUsage }
 ): CostDetails | null {
     if (!usage || !usage.input_tokens_details || usage.output_tokens === undefined || usage.output_tokens === null) {
         console.warn('Invalid or missing usage data for cost calculation:', usage);

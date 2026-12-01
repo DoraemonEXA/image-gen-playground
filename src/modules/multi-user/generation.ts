@@ -1,10 +1,16 @@
 import type { ApiUsage } from '../../lib/cost-utils';
-import { getStreamingBlockedReason, type ImageOutputFormat, MAX_EDIT_IMAGES, SVG_WRITER_MODELS } from '../../lib/models';
+import {
+    getStreamingBlockedReason,
+    type ImageOutputFormat,
+    MAX_EDIT_IMAGES,
+    SVG_WRITER_MODELS
+} from '../../lib/models';
 import type { User } from './accounts';
-import { balance, reconcileRejectedRequest, settle } from './billing';
+import { balance, settle, settleFailureUsage } from './billing';
 import { assert, config, isMultiUser } from './config';
 import { database } from './database';
-import { generationFailure, isInitialParameterRejection } from './generation-errors';
+import { reconcileFailedRequests } from './failed-request-billing';
+import { generationFailure } from './generation-errors';
 import { historyEntry, imagePath } from './history';
 import { requireUser } from './http';
 import type { NextRequest } from 'next/server';
@@ -12,22 +18,6 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { ImagesResponse } from 'openai/resources/images';
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 /** The only multi-user lifecycle the upstream generator needs to know. Null means legacy mode. */
 export function generationAccess(request: NextRequest) {
@@ -128,34 +118,26 @@ export function generationForUser(user: User, revalidate: () => void, onAdmissio
             saved++;
             return filename;
         },
-        finish(success: boolean, error?: unknown, providerAccepted = true) {
+        finish(success: boolean, error?: unknown) {
             if (!id || finished) return;
-            database()
-                .transaction(() => {
-                    const row = database().prepare('SELECT metadata FROM generations WHERE id=?').get(id) as {
-                        metadata: string;
-                    };
-                    const metadata = {
-                        ...JSON.parse(row.metadata),
-                        durationMs: Date.now() - started,
-                        ...(!success && error !== undefined ? { error: generationFailure(error) } : {})
-                    };
-                    database()
-                        .prepare(
-                            `UPDATE generations SET active=0,state=?,metadata=?,
+            const generationId = id;
+            const db = database();
+            const state = success ? 'complete' : saved ? 'partial' : 'failed';
+            db.transaction(() => {
+                const row = db.prepare('SELECT metadata FROM generations WHERE id=?').get(generationId) as {
+                    metadata: string;
+                };
+                const metadata = { ...JSON.parse(row.metadata), durationMs: Date.now() - started };
+                if (!success && error !== undefined) {
+                    metadata.error = generationFailure(error);
+                    settleFailureUsage(generationId, error);
+                }
+                db.prepare(
+                    `UPDATE generations SET active=0,state=?,metadata=?,
                     accounting=CASE WHEN accounting='pending' THEN 'needs_reconciliation' ELSE accounting END WHERE id=?`
-                        )
-                        .run(success ? 'complete' : saved ? 'partial' : 'failed', JSON.stringify(metadata), id);
-                    if (
-                        !success &&
-                        !saved &&
-                        !providerAccepted &&
-                        isInitialParameterRejection(error) &&
-                        config().autoReconcileInvalidRequests
-                    )
-                        reconcileRejectedRequest(id!);
-                })
-                .immediate();
+                ).run(state, JSON.stringify(metadata), generationId);
+                if (state === 'failed') reconcileFailedRequests(db, generationId);
+            }).immediate();
             finished = true;
         },
         result() {

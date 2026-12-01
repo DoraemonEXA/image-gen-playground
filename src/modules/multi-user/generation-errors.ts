@@ -10,7 +10,6 @@ export type GenerationFailure = {
     request_id?: string;
 };
 
-// Only explicit parameter validation rejections qualify under the operator's no-charge provider policy.
 const parameterCodes: Record<string, string> = {
     invalid_value: 'invalid value',
     invalid_parameter: 'invalid parameter',
@@ -37,7 +36,36 @@ const parameterNames = new Set([
     'partial_images'
 ]);
 
-export function isInitialParameterRejection(error: unknown): boolean {
+/** Preserves provider-reported top-level usage that the SDK otherwise drops from API errors. */
+export class MultiUserOpenAI extends OpenAI {
+    protected override makeStatusError(status: number, error: object, message: string | undefined, headers: Headers) {
+        const envelope = error && typeof error === 'object' ? (error as Record<string, unknown>) : undefined;
+        const topUsage = envelope?.usage;
+        const topSvgUsage = envelope?.svg_usage;
+        let normalized = error;
+        if (envelope && (topUsage != null || topSvgUsage != null)) {
+            const nested = envelope.error;
+            const details =
+                nested && typeof nested === 'object' && !Array.isArray(nested)
+                    ? (nested as Record<string, unknown>)
+                    : typeof nested === 'string'
+                      ? { message: nested }
+                      : undefined;
+            if (details)
+                normalized = {
+                    ...envelope,
+                    error: {
+                        ...details,
+                        ...(topUsage != null ? { usage: details.usage ?? topUsage } : {}),
+                        ...(topSvgUsage != null ? { svg_usage: details.svg_usage ?? topSvgUsage } : {})
+                    }
+                };
+        }
+        return super.makeStatusError(status, normalized, message, headers);
+    }
+}
+
+function isParameterRejection(error: unknown): boolean {
     return (
         error instanceof OpenAI.APIError &&
         error.status === 400 &&
@@ -57,7 +85,7 @@ export function generationFailure(error: unknown): GenerationFailure {
         const param = parameterNames.has(error.param ?? '') ? error.param! : undefined;
         const knownCode = Object.hasOwn(parameterCodes, error.code ?? '') ? error.code! : undefined;
         const status = error.status ?? 502;
-        const rejected = isInitialParameterRejection(error);
+        const rejected = isParameterRejection(error);
         const requestId =
             error.requestID && /^req_[A-Za-z0-9_-]{1,100}$/.test(error.requestID) ? error.requestID : undefined;
         return {

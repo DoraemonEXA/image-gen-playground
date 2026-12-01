@@ -69,6 +69,18 @@ test('bootstrap, funding, account provisioning, private generations, logout and 
     const result = await (await resultPromise).json();
     await expect(alice.getByText('Shared balance:', { exact: false })).toContainText('$1.9889');
     await expect(alice.locator('img[src*="/api/image/"]').first()).toBeVisible();
+    await alice.getByLabel('Prompt', { exact: true }).first().fill('mock-error');
+    const failedPromise = alice.waitForResponse(
+        (response) => response.url().endsWith('/api/images') && response.request().method() === 'POST'
+    );
+    await alice
+        .locator('button[type="submit"]')
+        .filter({ hasText: /^Generate$/ })
+        .click();
+    const failed = await failedPromise;
+    expect(failed.status()).toBe(400);
+    await expect(alice.getByText('Shared balance:', { exact: false })).toContainText('$1.9889');
+    await expect(alice.locator('button[type="submit"]').filter({ hasText: /^Generate$/ })).toBeEnabled();
     const secondContext = await browser.newContext({ storageState: await aliceContext.storageState() });
     const second = await secondContext.newPage();
     await second.goto('/');
@@ -155,6 +167,12 @@ test('bootstrap, funding, account provisioning, private generations, logout and 
     await page.getByLabel('Language', { exact: true }).selectOption('zh-CN');
     await page.getByLabel('主题', { exact: true }).selectOption('light');
     await expect(page.getByRole('heading', { name: '管理后台', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: '待核对（0)', exact: true })).toBeVisible();
+    const automaticZero = page
+        .getByRole('row')
+        .filter({ hasText: '请求失败，未保存图片，服务提供方也未报告用量，已自动按 0 美元入账。' });
+    await expect(automaticZero).toContainText('$0.0000');
+    await expect(automaticZero).toContainText('$1.9889');
     await page.screenshot({ path: '.cache/admin-zh-light.png', fullPage: true });
     await page.setViewportSize({ width: 390, height: 844 });
     await page.getByLabel('主题', { exact: true }).selectOption('dark');

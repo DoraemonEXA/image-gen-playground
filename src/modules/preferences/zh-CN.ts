@@ -26,6 +26,8 @@ export const zhCN: Readonly<Record<string, string>> = {
     'Authorization session changed. Connect the agent again.': '授权会话已更改，请重新连接智能体。',
     'Saved.': '已保存。',
     'Estimated API usage': '预估 API 用量',
+    'Automatically recorded $0 for a failed request with no saved images or reported usage.':
+        '请求失败，未保存图片，服务提供方也未报告用量，已自动按 0 美元入账。',
     'Unable to complete generation. Check your history for any saved results.':
         '无法完成生成，请查看历史记录中是否有已保存的结果。',
     'Provider authentication failed. Contact an administrator.': '服务提供方身份验证失败，请联系管理员。',

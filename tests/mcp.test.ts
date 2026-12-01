@@ -13,8 +13,9 @@ import {
     session,
     setEnabled
 } from '../src/modules/multi-user/accounts';
-import { adjustBalance, balance } from '../src/modules/multi-user/billing';
+import { adjustBalance, adminOverview, balance } from '../src/modules/multi-user/billing';
 import { closeDatabases, database, recoverInterruptedRequests } from '../src/modules/multi-user/database';
+import { AUTOMATIC_FAILED_REQUEST_REASON } from '../src/modules/multi-user/failed-request-billing';
 import { deleteHistory, deleteImages, history, imagePath } from '../src/modules/multi-user/history';
 import { expireHistoryBatch } from '../src/modules/multi-user/retention';
 import { hash, randomToken } from '../src/modules/multi-user/secrets';
@@ -172,7 +173,6 @@ beforeEach(async () => {
         MAX_ACTIVE_GLOBAL: '4',
         TRUST_PROXY: 'false'
     });
-    delete process.env.AUTO_RECONCILE_INVALID_REQUESTS;
     const setup = new URLSearchParams(new URL(issueSetupToken()).hash.slice(1)).get('token')!;
     const { secret } = await prepareSetup(setup, 'owner');
     const token = confirmSetup(setup, generateSync({ secret }), 'setup');
@@ -186,17 +186,117 @@ afterEach(async () => {
     fs.rmSync(directory, { recursive: true, force: true });
 });
 
-test('version 1 migration preserves accounts and balance, and is repeatable', () => {
+test('version 1 migration reaches the current schema, preserves accounts and balance, and is repeatable', () => {
     const db = database();
     db.exec(
         'DROP TABLE mcp_requests; DROP TABLE oauth_tokens; DROP TABLE oauth_codes; DROP TABLE oauth_grants; DROP TABLE oauth_requests; DROP TABLE oauth_clients; PRAGMA user_version=1;'
     );
     closeDatabases();
-    assert.equal(database().pragma('user_version', { simple: true }), 2);
+    assert.equal(database().pragma('user_version', { simple: true }), 3);
     assert.equal(balance().balance, 100000);
     assert.equal(session(owner.token)?.id, owner.id);
     closeDatabases();
-    assert.equal(database().pragma('user_version', { simple: true }), 2);
+    assert.equal(database().pragma('user_version', { simple: true }), 3);
+});
+
+test('version 3 migration reconciles only historical failed requests without output or usage once', () => {
+    const db = database();
+    const seed = (
+        id: string,
+        values: Partial<{
+            metadata: string;
+            state: string;
+            active: number;
+            accounting: string;
+            cost_units: number;
+            cost_details: string;
+            usage: string;
+            deleted: number;
+        }> = {}
+    ) =>
+        db
+            .prepare(
+                `INSERT INTO generations(id,user_id,created,model,metadata,state,active,accounting,
+                cost_units,cost_details,usage,deleted) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`
+            )
+            .run(
+                id,
+                owner.id,
+                1,
+                'gpt-image-2.6-flare',
+                values.metadata ?? '{"error":{"code":"generation_failed"}}',
+                values.state ?? 'failed',
+                values.active ?? 0,
+                values.accounting ?? 'needs_reconciliation',
+                values.cost_units ?? null,
+                values.cost_details ?? null,
+                values.usage ?? null,
+                values.deleted ?? 0
+            );
+    seed('eligible-null');
+    seed('eligible-empty', { usage: '{}' });
+    seed('eligible-explicit-nulls', { usage: '{"usage":null,"svgUsage":null}' });
+    seed('eligible-tombstone', { metadata: '{}', deleted: 1 });
+    seed('excluded-usage', { usage: '{"usage":{"output_tokens":1}}' });
+    seed('excluded-malformed', { usage: 'invalid' });
+    seed('excluded-unknown-key', { usage: '{"unknown":null}' });
+    seed('excluded-cost', { cost_units: 1 });
+    seed('excluded-image');
+    seed('excluded-ledger');
+    seed('excluded-state', { state: 'complete' });
+    seed('excluded-active', { active: 1 });
+    db.prepare('INSERT INTO images VALUES(?,?,?,?)').run('existing.png', 'excluded-image', owner.id, 'png');
+    db.prepare(
+        `INSERT INTO ledger(created,kind,amount,actor_id,user_id,generation_id,reason,balance_after)
+        VALUES(1,'reconciliation',0,NULL,?,?,?,?)`
+    ).run(owner.id, 'excluded-ledger', 'Existing review', balance().balance);
+    const version = balance().version;
+    db.pragma('user_version = 2');
+    closeDatabases();
+
+    const migrated = database();
+    assert.equal(migrated.pragma('user_version', { simple: true }), 3);
+    for (const id of ['eligible-null', 'eligible-empty', 'eligible-explicit-nulls', 'eligible-tombstone'])
+        assert.deepEqual(migrated.prepare('SELECT accounting,cost_units FROM generations WHERE id=?').get(id), {
+            accounting: 'reconciled',
+            cost_units: 0
+        });
+    for (const id of [
+        'excluded-usage',
+        'excluded-malformed',
+        'excluded-unknown-key',
+        'excluded-image',
+        'excluded-ledger',
+        'excluded-state',
+        'excluded-active'
+    ])
+        assert.equal(
+            (migrated.prepare('SELECT accounting FROM generations WHERE id=?').get(id) as { accounting: string })
+                .accounting,
+            'needs_reconciliation',
+            id
+        );
+    assert.deepEqual(
+        migrated.prepare('SELECT accounting,cost_units FROM generations WHERE id=?').get('excluded-cost'),
+        {
+            accounting: 'needs_reconciliation',
+            cost_units: 1
+        }
+    );
+    assert.equal(balance().version, version + 4);
+    assert.equal(
+        (
+            migrated
+                .prepare("SELECT COUNT(*) n FROM ledger WHERE reason=? AND kind='reconciliation' AND amount=0")
+                .get(AUTOMATIC_FAILED_REQUEST_REASON) as { n: number }
+        ).n,
+        4
+    );
+
+    closeDatabases();
+    assert.equal(database().pragma('user_version', { simple: true }), 3);
+    assert.equal(balance().version, version + 4);
+    assert.equal((database().prepare('SELECT COUNT(*) n FROM ledger').get() as { n: number }).n, 6);
 });
 
 test('MCP is opt-in and multi-user only; discovery advertises exact resource and OAuth capabilities', async () => {
@@ -889,7 +989,7 @@ test('billing and capacity limits apply across browser and MCP, and errors never
     const failed = await startJob(principal, 'generate', { request_id: 'failure', prompt: 'mock-error' });
     await drainJobs();
     assert.equal(jobResult(principal, failed).state, 'failed');
-    assert.equal(jobResult(principal, failed).accounting, 'needs_reconciliation');
+    assert.equal(jobResult(principal, failed).accounting, 'reconciled');
     assert.equal(await startJob(principal, 'generate', { request_id: 'failure', prompt: 'mock-error' }), failed);
     assert.equal(provider.calls() - before, 2);
     const current = balance();
@@ -1008,7 +1108,7 @@ test('provider parameter errors survive polling and restart without exposing pro
     closeDatabases();
     const result = jobResult(principal, id);
     assert.equal(result.state, 'failed');
-    assert.equal(result.accounting, 'needs_reconciliation');
+    assert.equal(result.accounting, 'reconciled');
     assert.deepEqual((result as unknown as { error: object }).error, {
         status: 400,
         code: 'invalid_value',
@@ -1019,16 +1119,33 @@ test('provider parameter errors survive polling and restart without exposing pro
     assert.doesNotMatch(JSON.stringify(result), /sk-test|private prompt/);
     const stored = database().prepare('SELECT metadata FROM generations WHERE id=?').get(id) as { metadata: string };
     assert.doesNotMatch(stored.metadata, /sk-test|private prompt/);
-    process.env.AUTO_RECONCILE_INVALID_REQUESTS = 'true';
     assert.equal(
         await startJob(principal, 'generate', { request_id: 'parameter-error', prompt: 'mock-invalid-param' }),
         id
     );
-    assert.equal(jobResult(principal, id).accounting, 'needs_reconciliation');
+    assert.equal(jobResult(principal, id).accounting, 'reconciled');
 });
 
-test('opt-in automatic reconciliation only settles explicit initial parameter rejections once', async () => {
-    process.env.AUTO_RECONCILE_INVALID_REQUESTS = 'true';
+test('ordinary initial provider rejections are automatically reconciled once across restart retries', async () => {
+    const { principal } = await grant();
+    const initial = balance().balance;
+    const before = provider.calls();
+    const args = { request_id: 'auto-reconcile-generic', prompt: 'mock-error' };
+    const id = await startJob(principal, 'generate', args);
+    await drainJobs();
+    assert.equal(jobResult(principal, id).state, 'failed');
+    assert.equal(jobResult(principal, id).accounting, 'reconciled');
+    assert.equal(balance().balance, initial);
+    assert.deepEqual(adminOverview().unresolved, []);
+    closeDatabases();
+    assert.equal(await startJob(principal, 'generate', args), id);
+    assert.equal(provider.calls(), before + 1);
+    assert.deepEqual(database().prepare('SELECT amount,kind,actor_id FROM ledger WHERE generation_id=?').all(id), [
+        { amount: 0, kind: 'reconciliation', actor_id: null }
+    ]);
+});
+
+test('parameter rejection reconciliation remains idempotent while saved results without usage await review', async () => {
     const { principal } = await grant();
     const initial = balance().balance;
     const before = provider.calls();
@@ -1042,16 +1159,71 @@ test('opt-in automatic reconciliation only settles explicit initial parameter re
     assert.equal(provider.calls(), before + 1);
     const ledger = database().prepare('SELECT amount,kind,actor_id FROM ledger WHERE generation_id=?').all(id);
     assert.deepEqual(ledger, [{ amount: 0, kind: 'reconciliation', actor_id: null }]);
-    for (const prompt of [
-        'mock-error',
-        'mock-server-failure',
-        'mock-disconnect',
-        'mock-no-usage',
-        'mock-invalid-param-with-usage'
-    ]) {
-        const unknown = await startJob(principal, 'generate', { request_id: prompt, prompt });
-        await drainJobs();
-        assert.equal(jobResult(principal, unknown).accounting, 'needs_reconciliation', prompt);
-    }
+    const prompt = 'mock-no-usage';
+    const unknown = await startJob(principal, 'generate', { request_id: prompt, prompt });
+    await drainJobs();
+    assert.equal(jobResult(principal, unknown).accounting, 'needs_reconciliation');
     assert.equal(balance().balance, initial);
+});
+
+test('provider error usage is charged when valid and left for review when malformed', async () => {
+    const { principal } = await grant();
+    const initial = balance().balance;
+    const id = await startJob(principal, 'generate', {
+        request_id: 'failed-with-usage',
+        prompt: 'mock-invalid-param-with-usage'
+    });
+    await drainJobs();
+    const result = jobResult(principal, id);
+    assert.equal(result.state, 'failed');
+    assert.equal(result.accounting, 'settled');
+    assert.equal(balance().balance, initial - 111);
+    assert.deepEqual(adminOverview().unresolved, []);
+    assert.deepEqual(database().prepare('SELECT amount,kind,actor_id FROM ledger WHERE generation_id=?').all(id), [
+        { amount: -111, kind: 'usage', actor_id: null }
+    ]);
+    const malformed = await startJob(principal, 'generate', {
+        request_id: 'failed-with-malformed-usage',
+        prompt: 'mock-invalid-param-with-malformed-usage'
+    });
+    await drainJobs();
+    assert.equal(jobResult(principal, malformed).state, 'failed');
+    assert.equal(jobResult(principal, malformed).accounting, 'needs_reconciliation');
+    assert.equal(balance().balance, initial - 111);
+    const stored = database().prepare('SELECT usage FROM generations WHERE id=?').get(malformed) as { usage: string };
+    assert.deepEqual(JSON.parse(stored.usage), { usage: { input_tokens_details: {} } });
+    assert.doesNotMatch(stored.usage, /unknown|sk-test|private/i);
+});
+
+test('top-level provider error usage is sanitized, charged, and rejects unexpected SVG usage', async () => {
+    const { principal } = await grant();
+    const initial = balance().balance;
+    const charged = await startJob(principal, 'generate', {
+        request_id: 'top-level-error-usage',
+        prompt: 'mock-top-level-error-usage'
+    });
+    await drainJobs();
+    assert.equal(jobResult(principal, charged).accounting, 'settled');
+    assert.equal(balance().balance, initial - 111);
+    const chargedRow = database().prepare('SELECT usage FROM generations WHERE id=?').get(charged) as { usage: string };
+    assert.deepEqual(JSON.parse(chargedRow.usage), {
+        usage: {
+            input_tokens_details: { text_tokens: 100, image_tokens: 200 },
+            output_tokens: 300
+        }
+    });
+    assert.doesNotMatch(chargedRow.usage, /total_tokens|secret|provider_note|private|unrelated/i);
+
+    const unexpectedSvg = await startJob(principal, 'generate', {
+        request_id: 'top-level-error-svg-usage',
+        prompt: 'mock-top-level-error-svg-usage'
+    });
+    await drainJobs();
+    assert.equal(jobResult(principal, unexpectedSvg).accounting, 'needs_reconciliation');
+    assert.equal(balance().balance, initial - 111);
+    const svgRow = database().prepare('SELECT usage FROM generations WHERE id=?').get(unexpectedSvg) as {
+        usage: string;
+    };
+    assert.deepEqual(JSON.parse(svgRow.usage), { svgUsage: { input_tokens: 100, output_tokens: 200 } });
+    assert.doesNotMatch(svgRow.usage, /secret|provider_note|private|unrelated/i);
 });

@@ -1,4 +1,5 @@
 import { config } from './config';
+import { reconcileFailedRequests } from './failed-request-billing';
 import Database from 'better-sqlite3';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -18,7 +19,7 @@ export function database() {
     db.pragma('busy_timeout = 5000');
     db.transaction(() => {
         const version = db!.pragma('user_version', { simple: true }) as number;
-        if (version > 2) throw new Error('Database is newer than this application');
+        if (version > 3) throw new Error('Database is newer than this application');
         if (version === 0) {
             db!.exec(`
                 CREATE TABLE settings (id INTEGER PRIMARY KEY CHECK(id=1), balance INTEGER NOT NULL DEFAULT 0,
@@ -82,6 +83,10 @@ export function database() {
                 );
                 PRAGMA user_version = 2;
             `);
+        }
+        if (version < 3) {
+            reconcileFailedRequests(db!);
+            db!.pragma('user_version = 3');
         }
     }).immediate();
     databases.set(filename, db);

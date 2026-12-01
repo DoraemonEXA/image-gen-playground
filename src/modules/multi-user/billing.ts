@@ -1,8 +1,10 @@
-import { type ApiUsage, calculateApiCost } from '../../lib/cost-utils';
+import { type ApiUsage, calculateApiCost, type SvgUsage } from '../../lib/cost-utils';
 import type { GptImageModel, SvgWriterModel } from '../../lib/models';
 import { assert } from './config';
 import { database } from './database';
-import type { ImagesResponse } from 'openai/resources/images';
+import OpenAI from 'openai';
+
+type ReportedSvgUsage = Partial<SvgUsage>;
 
 export type Balance = { balance: number; version: number };
 export function balance(): Balance {
@@ -64,7 +66,7 @@ export function adjustBalance(actor: string, action: unknown, amount: unknown, r
     return balance();
 }
 
-function validUsage(usage: ApiUsage | undefined, svg?: ImagesResponse.SvgUsage) {
+function validUsage(usage: ApiUsage | undefined, svg?: ReportedSvgUsage) {
     const values = [
         usage?.input_tokens_details?.text_tokens,
         usage?.input_tokens_details?.image_tokens,
@@ -74,7 +76,7 @@ function validUsage(usage: ApiUsage | undefined, svg?: ImagesResponse.SvgUsage) 
     return values.every((value) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0);
 }
 
-export function settle(id: string, usage: ApiUsage | undefined, svgUsage?: ImagesResponse.SvgUsage) {
+export function settle(id: string, usage: ApiUsage | undefined, svgUsage?: ReportedSvgUsage) {
     database()
         .transaction(() => {
             const row = database()
@@ -83,9 +85,14 @@ export function settle(id: string, usage: ApiUsage | undefined, svgUsage?: Image
             if (['settled', 'reconciled'].includes(row.accounting)) return;
             const metadata = JSON.parse(row.metadata);
             const svg = metadata.svg_model as SvgWriterModel | undefined;
-            const complete = validUsage(usage, svgUsage) && (metadata.output_format !== 'svg' || !!svgUsage);
+            const complete =
+                validUsage(usage, svgUsage) && (metadata.output_format !== 'svg' || !!svgUsage) && (!svgUsage || !!svg);
             const cost = complete
-                ? calculateApiCost(usage, row.model, svg && svgUsage ? { model: svg, usage: svgUsage } : undefined)
+                ? calculateApiCost(
+                      usage,
+                      row.model,
+                      svg && svgUsage ? { model: svg, usage: svgUsage as SvgUsage } : undefined
+                  )
                 : null;
             const units = cost ? Math.round(cost.estimated_cost_usd * 10_000) : null;
             const known = units !== null && Number.isSafeInteger(units) && units >= 0;
@@ -102,6 +109,45 @@ export function settle(id: string, usage: ApiUsage | undefined, svgUsage?: Image
         .immediate();
 }
 
+function numericField(value: unknown): number | undefined {
+    return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function record(value: unknown): Record<string, unknown> | undefined {
+    return value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : undefined;
+}
+
+/** Records only cost-relevant token counts explicitly included in a provider API error. */
+export function settleFailureUsage(id: string, error: unknown) {
+    if (!(error instanceof OpenAI.APIError)) return;
+    const body = record(error.error);
+    if (!body) return;
+    const hasUsage = body.usage !== undefined && body.usage !== null;
+    const hasSvgUsage = body.svg_usage !== undefined && body.svg_usage !== null;
+    if (!hasUsage && !hasSvgUsage) return;
+
+    const rawUsage = record(body.usage);
+    const rawDetails = record(rawUsage?.input_tokens_details);
+    const usage: ApiUsage | undefined = hasUsage
+        ? {
+              input_tokens_details: {
+                  text_tokens: numericField(rawDetails?.text_tokens),
+                  image_tokens: numericField(rawDetails?.image_tokens)
+              },
+              output_tokens: numericField(rawUsage?.output_tokens)
+          }
+        : undefined;
+
+    const rawSvgUsage = record(body.svg_usage);
+    const svgUsage: ReportedSvgUsage | undefined = hasSvgUsage
+        ? {
+              input_tokens: numericField(rawSvgUsage?.input_tokens),
+              output_tokens: numericField(rawSvgUsage?.output_tokens)
+          }
+        : undefined;
+    settle(id, usage, svgUsage);
+}
+
 export function reconcile(actor: string, id: string, amount: unknown, reason: unknown) {
     const units = money(amount);
     const text = reasonText(reason);
@@ -116,31 +162,6 @@ export function reconcile(actor: string, id: string, amount: unknown, reason: un
             );
             entry(-units, 'reconciliation', actor, row.user_id, id, text);
             database().prepare("UPDATE generations SET accounting='reconciled',cost_units=? WHERE id=?").run(units, id);
-        })
-        .immediate();
-}
-
-/** Called only for an initial provider parameter rejection under the configured no-charge policy. */
-export function reconcileRejectedRequest(id: string) {
-    database()
-        .transaction(() => {
-            const row = database()
-                .prepare(
-                    `SELECT user_id FROM generations g WHERE id=? AND active=0
-            AND state='failed' AND accounting='needs_reconciliation' AND usage IS NULL
-            AND NOT EXISTS(SELECT 1 FROM images i WHERE i.generation_id=g.id)`
-                )
-                .get(id) as { user_id: string } | undefined;
-            if (!row) return;
-            entry(
-                0,
-                'reconciliation',
-                null,
-                row.user_id,
-                id,
-                'Automatic zero charge: initial parameter rejection under AUTO_RECONCILE_INVALID_REQUESTS policy'
-            );
-            database().prepare("UPDATE generations SET accounting='reconciled',cost_units=0 WHERE id=?").run(id);
         })
         .immediate();
 }
